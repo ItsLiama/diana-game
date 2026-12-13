@@ -4,15 +4,16 @@
 // ============================================================================
 
 // Edit this to change the message shown on the win screen.
-const FINAL_MESSAGE = 'ההודעה שלך כאן';
+const FINAL_MESSAGE = 'אני אוהב אותך הכי הרבה בעולם ❤️';
 
 const W = 960, H = 540;          // logical size
 const GROUND = 478;              // y of the ground line
 const FONT = '"Varela Round", "Arial Rounded MT Bold", "Rubik", "Heebo", "Segoe UI", Arial, sans-serif';
 
-const ROOSTER_HP = 15;            // each punch = 1 HP
-const PUNCHES_PER_WINDOW = 3;     // punches allowed per tired window
-const TIRED_TIME = 4;             // seconds the rooster stays tired
+const ROOSTER_HP = 20;            // each punch = 1 HP
+const TIRED_TIME = 6;             // seconds the rooster stays tired (no punch limit)
+const PUNCH_TIME = 0.25;          // punch animation length = punch cooldown
+const TYPE_CPS = 30;              // typewriter speed (chars / second)
 const ROUND_MIN = 8, ROUND_MAX = 10;   // dodge round length (random)
 const MAX_HEARTS = 3;
 
@@ -20,7 +21,7 @@ const MAX_HEARTS = 3;
 const JUMP_V = 900, GRAVITY = 3400, JUMP_BUFFER = 0.15;
 
 // target on-screen sizes (logical px)
-const PLAYER_H = 150, ROOSTER_H = 260, CAGE_H = 190, GIRL_H = 140;
+const PLAYER_H = 150, ROOSTER_H = 260, CAGE_H = 190, GIRL_H = 140, TAXI_H = 230;
 
 const PLAYER_X = 200, ROOSTER_X = 800, CAGE_X = 780;
 const CAGE_PIVOT_Y = -40, CAGE_TOP = 16;   // chain hangs from above the screen
@@ -247,16 +248,19 @@ function whiteSilhouette(frame) {
 const ART = {};   // filled by loadArt()
 
 async function loadArt() {
-  const [pImg, rImg, cImg, gImg] = await Promise.all([
+  const [pImg, rImg, cImg, gImg, tImg] = await Promise.all([
     loadImage('assets/Faded_Beard_Chibi_Action_Sprite_Sheet.png'),
     loadImage('assets/Chibi_Rooster_Boss_Animation_Sheet.png'),
     loadImage('assets/Anxious_Girl_in_Silver_Birdcage.png'),
     loadImage('assets/Twin_Pixel_Sprites__Crouching_and_Cheering.png'),
+    loadImage('assets/taxi.png'),
   ]);
   const player = sliceSheet(pImg, { name: 'player', expected: 5 });
   const rooster = sliceSheet(rImg, { name: 'rooster', expected: 4, extractProjectile: true });
   const cage = sliceSheet(cImg, { name: 'cage', expected: 1 });
   const girl = sliceSheet(gImg, { name: 'girl', expected: 2 });
+  const taxi = sliceSheet(tImg, { name: 'taxi', expected: 1 });
+  paintTaxiSign(taxi.frames[0]);
   if (!rooster.projectile) throw new Error('drumstick not found in rooster sheet');
 
   // one scale per sheet, so all frames of a character keep the same proportions
@@ -276,11 +280,26 @@ async function loadArt() {
   ART.cage = ds(cage.frames[0], ART.cS);
   const [scared, happy] = girl.frames.map(f => ds(f, ART.gS));
   ART.girl = { scared, happy };
+  ART.tS = TAXI_H / taxi.frames[0].bodyH;
+  ART.taxi = ds(taxi.frames[0], ART.tS);
 
   // where the drumstick leaves the rooster's hand, relative to his feet/center
   const t = rooster.frames[1], p = rooster.projectile;
   ART.handDX = (p.sheetCx - t.sheetCx) * ART.rS;
   ART.handDY = (t.sheetBottom - p.sheetCy) * ART.rS;
+}
+
+// "סובוקי" on the taxi's white door panel (panel centre in the source image ≈ 675,840)
+function paintTaxiSign(frame) {
+  const c = frame.canvas.getContext('2d');
+  const cx = 675 - frame.sheetX, cy = 842 - frame.sheetY;
+  let size = 74;
+  c.font = `bold ${size}px ${FONT}`;
+  c.direction = 'rtl'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  const wText = c.measureText('סובוקי').width;
+  if (wText > 225) { size = Math.floor(size * 225 / wText); c.font = `bold ${size}px ${FONT}`; }
+  c.fillStyle = '#2b1d0e';
+  c.fillText('סובוקי', cx, cy);
 }
 
 function drawSprite(f, x, footY, scale, o = {}) {
@@ -365,32 +384,65 @@ const Sound = {
       this.tone(f, i === 5 ? 0.5 : 0.16, 'triangle', 0.2, 0, i * 0.13));
   },
   lose() { [392, 330, 262].forEach((f, i) => this.tone(f, 0.3, 'triangle', 0.18, 0, i * 0.22)); },
+  blip() { this.tone(540 + Math.random() * 90, 0.035, 'square', 0.025); },
+  next() { this.tone(880, 0.06, 'triangle', 0.07, 1100); },
+  kiss() {
+    this.tone(700, 0.10, 'sine', 0.10, 1300);
+    this.tone(900, 0.14, 'sine', 0.08, 1700, 0.13);
+    this.noise(0.05, 0.05, 5000, 0.1);
+  },
+  brake() { this.tone(1300, 0.18, 'triangle', 0.04, 900); },
+  engine(dur, f0, f1) {
+    if (!this.ac || this.muted) return;
+    const t = this.ac.currentTime;
+    const lp = this.ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 520;
+    const g = this.ac.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.16, t + 0.15);
+    g.gain.setValueAtTime(0.16, t + dur - 0.35);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    lp.connect(g); g.connect(this.master);
+    for (const [type, mul, vol] of [['sawtooth', 1, 1], ['square', 0.5, 0.5]]) {
+      const o = this.ac.createOscillator(), og = this.ac.createGain();
+      o.type = type; og.gain.value = vol;
+      o.frequency.setValueAtTime(f0 * mul, t);
+      o.frequency.linearRampToValueAtTime(f1 * mul, t + dur);
+      // rumble
+      const lfo = this.ac.createOscillator(), lg = this.ac.createGain();
+      lfo.frequency.value = 18; lg.gain.value = 6 * mul;
+      lfo.connect(lg); lg.connect(o.frequency);
+      o.connect(og); og.connect(lp);
+      o.start(t); o.stop(t + dur + 0.05); lfo.start(t); lfo.stop(t + dur + 0.05);
+    }
+  },
 };
 
 // ============================================================================
 //  Game state
 // ============================================================================
 
-let state = 'loading';     // loading | error | title | dodge | tired | recover | win | lose
+let state = 'loading';     // loading | error | title | intro | dodge | tired | recover | win | final | lose
 let errorText = '';
 let time = 0;              // global clock
 let stateT = 0;            // time in current state
 let player, rooster, cage, girl, drums, particles, shake, groundX, clouds, hills;
 let dodgeT, nextThrow, lastThrowT, lastLane, punchCooldown, buttons;
-let round, roundLen, roosterHP, windowPunches, windowEnd;
+let round, roundLen, roosterHP, ending, taxi;
+let dialog = null;          // active speech bubble that waits for a tap
 
 function resetWorld() {
   player = { x: PLAYER_X, h: 0, vy: 0, onGround: true, hearts: MAX_HEARTS,
              dizzy: 0, invuln: 0, jumpBuf: 0, punchT: 0, targetX: PLAYER_X, walking: false, arrived: false,
-             face: 1, kbV: 0 };
+             face: 1, kbV: 0, alpha: 1 };
   rooster = { x: ROOSTER_X, throwAnim: 0, flash: 0, wobble: 0, ko: false, koT: 0 };
   cage = { falling: false, x: CAGE_X, y: CAGE_TOP, vx: 0, vy: 0, rot: 0, vrot: 0,
            bounces: 0, landed: false, landT: 0, opened: false, gone: 0 };
-  girl = { show: false, t: 0, x: 0 };
+  girl = { show: false, t: 0, x: 0, hop: 0, hopT: 0, alpha: 1 };
   drums = []; particles = []; shake = { t: 0, dur: 1, mag: 0 };
   dodgeT = 0; nextThrow = 1.2; lastThrowT = -10; lastLane = 'low';
   punchCooldown = 0; buttons = [];
-  round = 0; roundLen = ROUND_MIN; roosterHP = ROOSTER_HP; windowPunches = 0; windowEnd = 0;
+  round = 0; roundLen = ROUND_MIN; roosterHP = ROOSTER_HP;
+  ending = { phase: 'none', t: 0 }; taxi = null; dialog = null;
 }
 
 function initScenery() {
@@ -405,7 +457,30 @@ function newCloud(x) {
 
 function setState(s) { state = s; stateT = 0; buttons = []; }
 
-function startGame() { resetWorld(); startRound(); }
+function startGame() { resetWorld(); startRound(); }        // retry: straight back into the fight
+
+// intro cutscene, then round 1
+function startIntro() {
+  resetWorld();
+  setState('intro');
+  say('rooster', 'אתה בחיים לא תצליח לשחרר את דיאנה!', () =>
+    say('dianaCage', 'הצילו ליאמיייי!', () =>
+      say('player', 'אל תדאגי, אני אציל אותך מאמי!', () => startRound())));
+}
+
+// ---- speech bubbles that wait for a tap (typewriter + "הבא")
+function say(who, text, onDone) {
+  dialog = { who, text, chars: Array.from(text), t: 0, onDone };
+}
+const dialogComplete = () => dialog && dialog.t * TYPE_CPS >= dialog.chars.length;
+function advanceDialog() {
+  if (!dialog || dialog.t < 0.15) return;
+  if (!dialogComplete()) { dialog.t = dialog.chars.length / TYPE_CPS + 0.01; return; }
+  const d = dialog;
+  dialog = null;
+  Sound.next();
+  if (d.onDone) d.onDone();
+}
 
 function startRound() {
   round++;
@@ -438,7 +513,7 @@ const PADS = {
   jump:  { x: 92,     y: H - 88, label: 'קפוץ', pressT: 0, enabled: () => state === 'dodge' && player.loseT === undefined },
   punch: { x: W - 92, y: H - 88, label: 'הרבץ', pressT: 0, enabled: () => canPunch() },
 };
-const padsVisible = () => state === 'dodge' || state === 'tired' || state === 'recover';
+const padsVisible = () => !dialog && (state === 'dodge' || state === 'tired' || state === 'recover');
 const inPad = (p, pad) => Math.hypot(p.x - pad.x, p.y - pad.y) <= PAD_R + 18;
 
 canvas.addEventListener('pointerdown', e => {
@@ -446,8 +521,9 @@ canvas.addEventListener('pointerdown', e => {
   Sound.init();
   const p = toLogical(e);
   if (inRect(p, { x: MUTE_BTN.x - 8, y: MUTE_BTN.y - 8, w: MUTE_BTN.w + 16, h: MUTE_BTN.h + 16 })) { Sound.toggle(); return; }
+  if (dialog) { advanceDialog(); return; }
   for (const b of buttons) if (b.ready() && inRect(p, b)) { b.onClick(); return; }
-  if (state === 'title') { startGame(); return; }
+  if (state === 'title') { startIntro(); return; }
   if (padsVisible()) {
     if (inPad(p, PADS.jump)) doJump();
     else if (inPad(p, PADS.punch)) doPunch();
@@ -466,9 +542,10 @@ window.addEventListener('keydown', e => {
   e.preventDefault();
   if (e.repeat) return;
   Sound.init();
+  if (dialog) { advanceDialog(); return; }
   const b = buttons.find(b => b.ready());
   if (b && (isEnter || isJump)) { b.onClick(); return; }
-  if (state === 'title') { startGame(); return; }
+  if (state === 'title') { startIntro(); return; }
   if (isJump) doJump();
   else if (isPunch) doPunch();
 });
@@ -482,7 +559,7 @@ function doPunch() {
   if (canPunch()) punch();
 }
 function canPunch() {
-  return state === 'tired' && player.arrived && windowPunches < PUNCHES_PER_WINDOW && stateT < TIRED_TIME;
+  return state === 'tired' && player.arrived && stateT < TIRED_TIME && punchCooldown <= 0;
 }
 
 // ============================================================================
@@ -580,12 +657,10 @@ function dust(x, y, n) {
 
 function punch() {
   if (punchCooldown > 0 || roosterHP <= 0) return;
-  punchCooldown = 0.13;
-  windowPunches++;
+  punchCooldown = PUNCH_TIME;
   roosterHP = Math.max(0, roosterHP - 1);
   const isKO = roosterHP <= 0;
-  if (windowPunches >= PUNCHES_PER_WINDOW && !isKO) windowEnd = Math.min(TIRED_TIME, stateT + 0.6);
-  player.punchT = 0.2;
+  player.punchT = PUNCH_TIME;
   rooster.flash = 1; rooster.wobble = 1;
   const fx = player.x + (ART.player.punch.bodyR - ART.player.punch.ax) * ART.pS;
   const fy = GROUND - 92;
@@ -603,6 +678,7 @@ function punch() {
 function startWin() {
   setState('win');
   rooster.ko = true; rooster.koT = 0;
+  ending = { phase: 'ko', t: 0 };
 }
 
 function update(dt) {
@@ -629,6 +705,12 @@ function update(dt) {
   if (punchCooldown > 0) punchCooldown -= dt;
 
   for (const pad of Object.values(PADS)) if (pad.pressT > 0) pad.pressT -= dt;
+  if (dialog) {
+    const before = Math.floor(dialog.t * TYPE_CPS);
+    dialog.t += dt;
+    const now = Math.floor(dialog.t * TYPE_CPS);
+    if (now > before && now <= dialog.chars.length && now % 2 === 0) Sound.blip();
+  }
 
   if (state === 'dodge') {
     dodgeT += dt;
@@ -643,7 +725,6 @@ function update(dt) {
       if (player.loseT <= 0) { setState('lose'); Sound.lose(); makeLoseButtons(); }
     } else if (dodgeT >= roundLen && player.onGround) {
       setState('tired');
-      windowPunches = 0; windowEnd = TIRED_TIME;
       player.jumpBuf = 0;
       player.targetX = rooster.x + (ART.rooster.tired.bodyL - ART.rooster.tired.ax) * ART.rS
                        - (ART.player.punch.bodyR - ART.player.punch.ax) * ART.pS + 22;
@@ -656,11 +737,13 @@ function update(dt) {
       player.x = Math.min(player.targetX, player.x + 420 * dt);
       if (player.x >= player.targetX) { player.walking = false; player.arrived = true; }
     }
-    if (stateT >= windowEnd) startRecover();
+    if (stateT >= TIRED_TIME) startRecover();
   } else if (state === 'recover') {
     updateRecover(dt);
   } else if (state === 'win') {
     updateWin(dt);
+  } else if (state === 'final') {
+    if (Math.random() < dt * 9) floatHeart(rand(30, W - 30), H + 20, rand(14, 30), rand(-120, -60), 5);
   } else if (state === 'lose') {
     updateDrums(dt, false);
   }
@@ -673,6 +756,7 @@ function update(dt) {
     if (p.type === 'feather') { p.vy += 160 * dt; p.vx *= 0.97; p.rot += dt * 3; }
     if (p.type === 'puff') { p.vx *= 0.9; p.vy *= 0.9; p.size += dt * 40; }
     if (p.type === 'heart') { p.x += Math.sin(time * 3 + p.seed) * 30 * dt; }
+    if (p.type === 'exhaust') { p.vx *= 0.95; p.vy *= 0.95; p.size += dt * 30; }
     if (p.rot !== undefined && p.type === 'star') p.rot += dt * 8;
   }
   particles = particles.filter(p => p.life > 0);
@@ -710,6 +794,10 @@ function updateRecover(dt) {
   }
 }
 
+function floatHeart(x, y, size, vy, life = 3.2) {
+  particles.push({ type: 'heart', x, y, vx: 0, vy, life, max: life, size, seed: rand(0, 9) });
+}
+
 function updateWin(dt) {
   const t = stateT;
   rooster.koT += dt;
@@ -717,16 +805,12 @@ function updateWin(dt) {
 
   // player steps back
   if (t > 0.6 && t < 0.6 + dt * 1.5) { player.targetX = 400; player.walking = true; }
-  if (player.walking) {
+  if (player.walking && ending.phase !== 'board') {
     player.face = -1;
     player.x = Math.max(player.targetX, player.x - 300 * dt);
     if (player.x <= player.targetX) { player.walking = false; player.face = 1; }
   }
-  // little victory hops once the girl is free
   updatePlayerPhysics(dt);
-  if (girl.show && player.onGround && !player.walking && girl.t > 0.4 && Math.random() < dt * 1.2) {
-    player.jumpBuf = JUMP_BUFFER;
-  }
 
   // cage falls
   if (t > 0.9 && !cage.falling) {
@@ -759,25 +843,82 @@ function updateWin(dt) {
       Sound.pop();
       const cy = GROUND - CAGE_H * 0.45;
       for (let i = 0; i < 18; i++) {
-        const a = rand(0, Math.PI * 2), s = rand(80, 260);
+        const a = rand(0, Math.PI * 2), sp = rand(80, 260);
         particles.push({ type: 'puff', x: cage.x + Math.cos(a) * 20, y: cy + Math.sin(a) * 30,
-          vx: Math.cos(a) * s, vy: Math.sin(a) * s * 0.7, life: rand(0.5, 0.8), max: 0.8, size: rand(18, 32) });
+          vx: Math.cos(a) * sp, vy: Math.sin(a) * sp * 0.7, life: rand(0.5, 0.8), max: 0.8, size: rand(18, 32) });
       }
       girl.show = true; girl.t = 0; girl.x = cage.x;
       setTimeout(() => Sound.win(), 150);
     }
   }
   if (cage.opened) cage.gone = Math.min(1, cage.gone + dt * 5);
-  if (girl.show) {
-    girl.t += dt;
-    if (Math.random() < dt * 5) {
-      particles.push({ type: 'heart', x: rand(girl.x - 220, girl.x + 120), y: GROUND - rand(20, 120),
-        vx: 0, vy: rand(-90, -50), life: 3.2, max: 3.2, size: rand(10, 20), seed: rand(0, 9) });
+  if (girl.show) girl.t += dt;
+
+  // ---- ending script
+  ending.t += dt;
+  const E = ending;
+  const go = phase => { E.phase = phase; E.t = 0; };
+  if (E.phase === 'ko') {
+    if (girl.show && girl.t > 0.9 && !player.walking) go('hop');
+  } else if (E.phase === 'hop') {                       // Diana hops to the player
+    girl.hopT += dt;
+    girl.x -= 175 * dt;
+    girl.hop = Math.abs(Math.sin(girl.hopT * Math.PI / 0.32)) * 26;
+    if (girl.x - player.x <= 112) {
+      girl.x = player.x + 112; girl.hop = 0;
+      go('kiss');
+      const mx = player.x + 56, my = GROUND - 175;
+      particles.push({ type: 'bigheart', x: mx, y: my, vx: 0, vy: -12, life: 1.8, max: 1.8 });
+      for (let i = 0; i < 16; i++) {
+        const a = rand(0, Math.PI * 2), sp = rand(60, 200);
+        particles.push({ type: 'heart', x: mx, y: my, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
+          life: rand(1.2, 2.2), max: 2.2, size: rand(10, 20), seed: rand(0, 9) });
+      }
+      Sound.kiss();
     }
-    if (girl.t > 1.0 && !buttons.length) {
-      buttons.push(makeButton('שחק שוב', W / 2 - 100, 176, 200, 58, () => startGame(), 0));
+  } else if (E.phase === 'kiss') {
+    if (Math.random() < dt * 6) floatHeart(player.x + 56 + rand(-90, 90), GROUND - rand(40, 140), rand(10, 18), rand(-90, -50));
+    if (E.t > 1.7) {
+      go('talk');
+      say('diana', 'בוא נחזור הביתה', () => {
+        go('taxiIn');
+        taxi = { x: W + 190, stopX: girl.x + 235, vx: 0, startX: W + 190 };
+        Sound.engine(2.0, 70, 48);
+      });
+    }
+  } else if (E.phase === 'taxiIn') {                     // taxi drives in from the right and stops
+    const k = clamp(E.t / 1.9, 0, 1);
+    taxi.x = lerp(taxi.startX, taxi.stopX, 1 - (1 - k) ** 3);
+    exhaust(dt);
+    if (k >= 1) { Sound.brake(); go('board'); }
+  } else if (E.phase === 'board') {                      // both walk in and fade
+    const door = taxi.x - 30;
+    player.walking = true; player.face = 1;
+    player.x = Math.min(door - 20, player.x + 230 * dt);
+    girl.x = Math.min(door + 10, girl.x + 150 * dt);
+    girl.hopT += dt; girl.hop = Math.abs(Math.sin(girl.hopT * Math.PI / 0.32)) * 14;
+    player.alpha = girl.alpha = clamp(1 - (E.t - 0.25) / 0.8, 0, 1);
+    if (E.t > 1.25) {
+      player.walking = false; girl.hop = 0;
+      Sound.thud(); go('leave'); Sound.engine(2.4, 55, 120);
+    }
+  } else if (E.phase === 'leave') {                      // drive off to the left
+    if (E.t > 0.35) { taxi.vx -= 900 * dt; taxi.x += taxi.vx * dt; }
+    exhaust(dt);
+    if (taxi.x < -280) {
+      particles = particles.filter(p => p.type !== 'exhaust');
+      setState('final');
+      buttons.push(makeButton('שחק שוב', W / 2 - 110, 360, 220, 64, () => startIntro(), 1.0));
     }
   }
+}
+
+function exhaust(dt) {
+  if (!taxi || Math.random() > dt * 22) return;
+  const f = ART.taxi, s = ART.tS;
+  const rx = taxi.x + (f.bodyR - f.ax) * s - 6;
+  particles.push({ type: 'exhaust', x: rx, y: GROUND - 22, vx: rand(30, 90), vy: rand(-40, -10),
+    life: 0.6, max: 0.6, size: rand(6, 10) });
 }
 
 function makeButton(label, x, y, w, h, onClick, delay = 0.4) {
@@ -918,6 +1059,72 @@ function drawRooster() {
   drawSprite(f, x, GROUND + 2, ART.rS, o);
 }
 
+// ---- speech bubbles ------------------------------------------------------
+function speakerGeo(who) {
+  switch (who) {
+    case 'rooster':   return { ax: rooster.x - 70, ay: GROUND - 190, bx: 440, by: 175 };
+    case 'dianaCage': return { ax: CAGE_X - 45 + Math.sin(cage.rot) * 150, ay: 120, bx: 470, by: 95 };
+    case 'player':    return { ax: player.x + 25, ay: GROUND - 150, bx: player.x + 250, by: GROUND - 255 };
+    case 'diana':     return { ax: girl.x - 5, ay: GROUND - 150, bx: girl.x + 70, by: GROUND - 255 };
+    case 'roosterTired': return { ax: rooster.x - 75, ay: GROUND - 180, bx: rooster.x - 215, by: GROUND - 292 };
+  }
+}
+
+// rounded bubble, tail toward the speaker, RTL typewriter text, optional "הבא"
+function drawBubble(str, shown, g, showNext) {
+  const size = 26, lh = 34, pad = 20;
+  const lines = wrapLines(str, 440, size);
+  setFont(size);
+  const tw = Math.max(...lines.map(l => ctx.measureText(l).width));
+  const w = Math.max(tw + pad * 2, showNext ? 160 : 0);
+  const h = lines.length * lh + pad * 2 - 6 + (showNext ? 30 : 0);
+  const x = clamp(g.bx - w / 2, 8, W - 8 - w), y = clamp(g.by - h / 2, 8, H - 8 - h);
+
+  // tail: from the bubble edge facing the speaker, toward the speaker
+  let b1, b2, bc;
+  if (g.ay > y + h) { const cx = clamp(g.ax, x + 30, x + w - 30); bc = [cx, y + h]; b1 = [cx - 13, y + h - 4]; b2 = [cx + 13, y + h - 4]; }
+  else if (g.ay < y) { const cx = clamp(g.ax, x + 30, x + w - 30); bc = [cx, y]; b1 = [cx - 13, y + 4]; b2 = [cx + 13, y + 4]; }
+  else if (g.ax < x) { const cy = clamp(g.ay, y + 20, y + h - 20); bc = [x, cy]; b1 = [x + 4, cy - 12]; b2 = [x + 4, cy + 12]; }
+  else { const cy = clamp(g.ay, y + 20, y + h - 20); bc = [x + w, cy]; b1 = [x + w - 4, cy - 12]; b2 = [x + w - 4, cy + 12]; }
+  const dx = g.ax - bc[0], dy = g.ay - bc[1], dist = Math.hypot(dx, dy) || 1;
+  const len = clamp(dist - 8, 14, 58);
+  const tip = [bc[0] + dx / dist * len, bc[1] + dy / dist * len];
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,.18)'; ctx.shadowOffsetY = 4; ctx.shadowBlur = 6;
+  roundRect(x, y, w, h, 22); ctx.fillStyle = '#fff'; ctx.fill();
+  ctx.restore();
+  roundRect(x, y, w, h, 22); ctx.lineWidth = 3; ctx.strokeStyle = '#2b1d0e'; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(...b1); ctx.lineTo(...tip); ctx.lineTo(...b2); ctx.closePath();
+  ctx.fillStyle = '#fff'; ctx.fill();
+  ctx.beginPath(); ctx.moveTo(...b1); ctx.lineTo(...tip); ctx.lineTo(...b2);
+  ctx.lineWidth = 3; ctx.strokeStyle = '#2b1d0e'; ctx.lineJoin = 'round'; ctx.stroke();
+
+  // typewriter text, right-aligned (RTL)
+  let budget = shown;
+  setFont(size);
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#2b1d0e';
+  lines.forEach((line, i) => {
+    if (budget <= 0) return;
+    const chars = Array.from(line);
+    ctx.fillText(chars.slice(0, Math.max(0, Math.floor(budget))).join(''), x + w - pad, y + pad + lh / 2 - 3 + i * lh);
+    budget -= chars.length + 1;
+  });
+
+  if (showNext) {
+    const nx = x + pad - 4, ny = y + h - 36, nw = 84, nh = 28;
+    roundRect(nx, ny, nw, nh, 14); ctx.fillStyle = '#ff7a2e'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = '#2b1d0e'; ctx.stroke();
+    text('הבא ◀', nx + nw / 2 - Math.abs(Math.sin(time * 6)) * 2, ny + nh / 2 + 1, 17, '#fff', null);
+  }
+}
+
+function drawDialog() {
+  if (!dialog) return;
+  const shown = Math.min(dialog.chars.length, dialog.t * TYPE_CPS);
+  drawBubble(dialog.text, shown, speakerGeo(dialog.who), dialogComplete());
+}
+
 function drawPlayer() {
   const P = ART.player;
   let f;
@@ -929,10 +1136,11 @@ function drawPlayer() {
   if (player.invuln > 0 && player.dizzy <= 0 && Math.floor(time * 14) % 2 === 0) return;  // blink
   if (player.invuln > 0 && player.dizzy > 0 && Math.floor(time * 20) % 3 === 0) return;
   // shadow
-  ctx.fillStyle = 'rgba(0,0,0,.18)';
+  ctx.fillStyle = `rgba(0,0,0,${0.18 * player.alpha})`;
   const sh = Math.max(0.4, 1 - player.h / 250);
   ctx.beginPath(); ctx.ellipse(player.x, GROUND + 3, 38 * sh, 7 * sh, 0, 0, Math.PI * 2); ctx.fill();
-  drawSprite(f, player.x, GROUND + 4 - player.h, ART.pS, player.face < 0 ? { sx: -1 } : {});
+  if (player.alpha <= 0) return;
+  drawSprite(f, player.x, GROUND + 4 - player.h, ART.pS, { sx: player.face < 0 ? -1 : 1, alpha: player.alpha });
 }
 
 function drawDrums() {
@@ -948,11 +1156,20 @@ function drawDrums() {
 }
 
 function drawGirl() {
-  if (!girl.show) return;
+  if (!girl.show || girl.alpha <= 0) return;
   const t = girl.t;
   const pop = t < 0.35 ? (t / 0.35) * 1.15 : 1 + 0.15 * Math.max(0, 1 - (t - 0.35) / 0.25);
-  const bob = Math.abs(Math.sin(t * 5)) * 8 * (t > 0.6 ? 1 : 0);
-  drawSprite(ART.girl.happy, girl.x, GROUND + 4 - bob, ART.gS, { sx: pop, sy: pop });
+  const cheer = ending.phase === 'ko' && t > 0.6 ? Math.abs(Math.sin(t * 5)) * 8 : 0;
+  drawSprite(ART.girl.happy, girl.x, GROUND + 4 - cheer - girl.hop, ART.gS, { sx: pop, sy: pop, alpha: girl.alpha });
+}
+
+function drawTaxi() {
+  if (!taxi) return;
+  const moving = ending.phase === 'taxiIn' || (ending.phase === 'leave' && taxi.vx < 0);
+  const bob = moving ? Math.abs(Math.sin(time * 22)) * 2.5 : 0;
+  ctx.fillStyle = 'rgba(0,0,0,.2)';
+  ctx.beginPath(); ctx.ellipse(taxi.x, GROUND + 4, 130, 11, 0, 0, Math.PI * 2); ctx.fill();
+  drawSprite(ART.taxi, taxi.x, GROUND + 8 - bob, ART.tS);
 }
 
 function drawParticles() {
@@ -977,6 +1194,16 @@ function drawParticles() {
     } else if (p.type === 'heart') {
       heartPath(p.x, p.y, p.size);
       ctx.fillStyle = '#ff4f86'; ctx.fill(); ctx.strokeStyle = '#7a0f35'; ctx.lineWidth = 2; ctx.stroke();
+    } else if (p.type === 'bigheart') {
+      const age = p.max - p.life;
+      const sc = age < 0.25 ? (age / 0.25) * 1.25 : 1.25 - Math.min(0.25, (age - 0.25) * 1.2) + Math.sin(age * 12) * 0.04;
+      ctx.translate(p.x, p.y); ctx.scale(sc, sc);
+      heartPath(0, -30, 64);
+      ctx.fillStyle = '#ff2e6e'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#7a0f35'; ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,.55)';
+      ctx.beginPath(); ctx.ellipse(-14, -14, 7, 10, -0.6, 0, Math.PI * 2); ctx.fill();
+    } else if (p.type === 'exhaust') {
+      ctx.fillStyle = '#c9c9c9'; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
     } else if (p.type === 'pow') {
       const age = p.max - p.life;
       const sc = age < 0.08 ? 0.5 + age / 0.08 * 0.8 : 1.3 - Math.min(0.3, (age - 0.08) * 1.5);
@@ -1116,20 +1343,6 @@ function drawButton(b) {
   ctx.restore();
 }
 
-function speechBubble(str, x, y) {
-  setFont(26);
-  const w = ctx.measureText(str).width + 36, h = 52;
-  roundRect(x - w / 2, y - h / 2, w, h, 20);
-  ctx.fillStyle = '#fff'; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = '#2b1d0e'; ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(x + w / 2 - 40, y + h / 2 - 2); ctx.lineTo(x + w / 2 + 8, y + h / 2 + 26); ctx.lineTo(x + w / 2 - 14, y + h / 2 - 2);
-  ctx.fillStyle = '#fff'; ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(x + w / 2 - 40, y + h / 2); ctx.lineTo(x + w / 2 + 8, y + h / 2 + 26); ctx.lineTo(x + w / 2 - 14, y + h / 2);
-  ctx.stroke();
-  text(str, x, y + 1, 26, '#2b1d0e', null);
-}
-
 function wrapLines(str, maxW, size) {
   setFont(size);
   const out = [];
@@ -1170,8 +1383,9 @@ function render() {
   drawRooster();
   drawGirl();
   drawPlayer();
+  drawTaxi();
   drawDrums();
-  drawParticles();
+  if (state !== 'final') drawParticles();
   ctx.restore();
 
   if (state === 'title') {
@@ -1184,7 +1398,7 @@ function render() {
     text('קפוץ: כפתור שמאלי / רווח  •  הרבץ: כפתור ימני / F', W / 2, 350, 22, '#e6f2ff', '#1b2a3a', 5);
   }
 
-  if (state === 'dodge' || state === 'tired' || state === 'recover' || state === 'win') drawHUD();
+  if ((state === 'dodge' || state === 'tired' || state === 'recover' || state === 'win') && !taxi) drawHUD();
 
   if (state === 'dodge' && stateT < 1.8) {
     ctx.globalAlpha = clamp((1.8 - stateT) * 2, 0, 1);
@@ -1197,41 +1411,41 @@ function render() {
   }
 
   if (state === 'tired') {
-    speechBubble('אני... מותש...', rooster.x - 160, GROUND - 250);
-    if (player.arrived && stateT < windowEnd) {
-      const s = 1 + Math.sin(time * 8) * 0.05;
-      ctx.save(); ctx.translate(W / 2 - 60, 120); ctx.scale(s, s);
-      text(windowPunches < PUNCHES_PER_WINDOW ? 'עכשיו! הרבץ לו!' : 'יפה!', 0, 0, 44, '#ffd23a', '#5a1c00', 9);
-      ctx.restore();
-      // punches left in this window
-      for (let i = 0; i < PUNCHES_PER_WINDOW; i++) {
-        const x = W / 2 - 60 + (i - 1) * 34, used = i >= PUNCHES_PER_WINDOW - windowPunches;
-        ctx.beginPath(); ctx.arc(x, 170, 12, 0, Math.PI * 2);
-        ctx.fillStyle = used ? 'rgba(255,255,255,.3)' : '#ff5a3a'; ctx.fill();
-        ctx.lineWidth = 3; ctx.strokeStyle = '#2b1d0e'; ctx.stroke();
-      }
-    }
-    // tired-window timer
-    const frac = clamp(1 - stateT / TIRED_TIME, 0, 1), bw = 200, bx = W / 2 - 60 - bw / 2, by = 194;
-    roundRect(bx, by, bw, 10, 5); ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.fill();
-    if (frac > 0) { roundRect(bx + bw * (1 - frac), by, bw * frac, 10, 5); ctx.fillStyle = '#fff'; ctx.fill(); }
+    drawBubble('אני... מותש...', stateT * TYPE_CPS, speakerGeo('roosterTired'), false);
+    // thin bar over the rooster: remaining tired time
+    const frac = clamp(1 - stateT / TIRED_TIME, 0, 1), bw = 120, bx = rooster.x + 5 - bw / 2, by = GROUND - 262;
+    roundRect(bx - 2, by - 2, bw + 4, 10, 5); ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fill();
+    if (frac > 0) { roundRect(bx + bw * (1 - frac), by, bw * frac, 6, 3); ctx.fillStyle = frac > 0.3 ? '#ffd23a' : '#ff7a3a'; ctx.fill(); }
   }
 
-  if (state === 'recover') speechBubble('חזרתי!', rooster.x - 130, GROUND - 270);
+  if (state === 'recover') drawBubble('חזרתי!', stateT * TYPE_CPS * 1.5, speakerGeo('roosterTired'), false);
+
+  drawDialog();
 
   if (padsVisible()) drawPads();
 
-  if (state === 'win' && girl.show && girl.t > 0.5) {
-    const a = clamp((girl.t - 0.5) * 3, 0, 1);
+  if (state === 'final') {
+    const a = clamp(stateT * 1.5, 0, 1);
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, `rgba(255,190,215,${0.82 * a})`); g.addColorStop(1, `rgba(255,120,170,${0.82 * a})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    drawParticles();
     ctx.globalAlpha = a;
-    const lines = wrapLines(FINAL_MESSAGE, 600, 34);
-    const ph = 40 + lines.length * 44;
-    roundRect(W / 2 - 340, 64, 680, ph, 24);
-    ctx.fillStyle = 'rgba(255,255,255,.93)'; ctx.fill();
-    ctx.lineWidth = 4; ctx.strokeStyle = '#ff4f86'; ctx.stroke();
-    lines.forEach((l, i) => text(l, W / 2, 64 + 20 + 22 + i * 44, 34, '#c2185b', null));
+    const sc = 0.85 + 0.15 * Math.min(1, stateT * 2) + Math.sin(time * 2.2) * 0.015;
+    ctx.save(); ctx.translate(W / 2, 200); ctx.scale(sc, sc);
+    setFont(58);
+    const fs = Math.min(58, Math.floor(58 * 880 / ctx.measureText(FINAL_MESSAGE).width));
+    const lines = wrapLines(FINAL_MESSAGE, 900, fs);
+    lines.forEach((l, i) => {
+      const yy = (i - (lines.length - 1) / 2) * fs * 1.25;
+      ctx.save(); ctx.shadowColor = 'rgba(122,15,53,.35)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 4;
+      text(l, 0, yy, fs, '#fff', null);
+      ctx.restore();
+      text(l, 0, yy, fs, '#fff', '#c2185b', 3);
+    });
+    ctx.restore();
     ctx.globalAlpha = 1;
-    for (const b of buttons) { b.y = 64 + ph + 18; drawButton(b); }
+    for (const b of buttons) drawButton(b);
   }
 
   if (state === 'lose') {
@@ -1300,6 +1514,7 @@ loadArt().then(() => {
 window.GAME = {
   get state() { return state; }, get player() { return player; }, get drums() { return drums; },
   get dodgeT() { return dodgeT; }, set dodgeT(v) { dodgeT = v; }, get roosterHP() { return roosterHP; }, get round() { return round; },
-  get stateT() { return stateT; }, get windowPunches() { return windowPunches; }, PADS,
+  get stateT() { return stateT; }, PADS, get dialog() { return dialog; }, get ending() { return ending; },
+  get taxi() { return taxi; }, advanceDialog,
   get buttons() { return buttons; }, ART,
 };
