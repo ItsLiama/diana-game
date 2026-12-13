@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>הצל את דיאנה!</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; overflow: hidden;
+    touch-action: none; -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  #game { position: fixed; display: block; touch-action: none; }
+  #rotate {
+    position: fixed; top: 0; left: 0; right: 0; display: none;
+    padding: 10px 12px; text-align: center; z-index: 2; pointer-events: none;
+    font: bold 18px "Varela Round", "Arial Rounded MT Bold", "Rubik", "Segoe UI", Arial, sans-serif;
+    color: #fff; background: rgba(0,0,0,.65);
+  }
+  #rotate.show { display: block; }
+</style>
+</head>
+<body>
+<div id="rotate">📱↻ סובב את הטלפון</div>
+<canvas id="game" width="960" height="540"></canvas>
+<script src="game.js"></script>
+</body>
+</html>
