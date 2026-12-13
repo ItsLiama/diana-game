@@ -332,6 +332,9 @@ function drawSprite(f, x, footY, scale, o = {}) {
 const Sound = {
   ac: null, master: null,
   muted: localStorage.getItem('diana_muted') === '1',
+  hussData: null, hussBuf: null,
+  // runs inside the first tap/key press: creating + resuming the context and playing a
+  // silent buffer there is what unlocks audio on iPhone Safari
   init() {
     if (!this.ac) {
       try {
@@ -339,9 +342,32 @@ const Sound = {
         this.master = this.ac.createGain();
         this.master.gain.value = this.muted ? 0 : 0.6;
         this.master.connect(this.ac.destination);
+        const silent = this.ac.createBufferSource();
+        silent.buffer = this.ac.createBuffer(1, 1, 22050);
+        silent.connect(this.ac.destination); silent.start(0);
       } catch (e) { this.ac = null; }
+      this.decodeSamples();
     }
-    if (this.ac && this.ac.state === 'suspended') this.ac.resume();
+    if (this.ac && this.ac.state !== 'running' && this.ac.resume) this.ac.resume();
+  },
+  // the mp3 is fetched at page load; decode it as soon as there is an AudioContext
+  decodeSamples() {
+    if (!this.ac || !this.hussData || this.hussBuf) return;
+    const data = this.hussData; this.hussData = null;
+    const done = buf => { this.hussBuf = buf; };
+    try {
+      const pr = this.ac.decodeAudioData(data, done, () => {});   // callback form for old Safari
+      if (pr && pr.then) pr.then(done).catch(() => {});
+    } catch (e) {}
+  },
+  huss() {
+    if (!this.ac || this.muted || !this.hussBuf) return;
+    const src = this.ac.createBufferSource();
+    src.buffer = this.hussBuf;
+    src.playbackRate.value = 0.95 + Math.random() * 0.10;        // 0.95–1.05
+    const g = this.ac.createGain(); g.gain.value = 1.4;
+    src.connect(g); g.connect(this.master);
+    src.start(0);
   },
   toggle() {
     this.muted = !this.muted;
@@ -416,6 +442,13 @@ const Sound = {
     }
   },
 };
+
+// preload the punch sample right away so the first punch has no delay
+fetch('assets/huss.mp3').then(r => r.ok ? r.arrayBuffer() : null).then(buf => {
+  if (!buf) return;
+  Sound.hussData = buf;
+  Sound.decodeSamples();
+}).catch(() => {});
 
 // ============================================================================
 //  Game state
@@ -511,7 +544,7 @@ const inRect = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= 
 const PAD_R = 55;
 const PADS = {
   jump:  { x: 92,     y: H - 88, label: 'קפוץ', pressT: 0, enabled: () => state === 'dodge' && player.loseT === undefined },
-  punch: { x: W - 92, y: H - 88, label: 'הרבץ', pressT: 0, enabled: () => canPunch() },
+  punch: { x: W - 92, y: H - 88, label: 'הרבץ', pressT: 0, enabled: () => punchWindowOpen() },
 };
 const padsVisible = () => !dialog && (state === 'dodge' || state === 'tired' || state === 'recover');
 const inPad = (p, pad) => Math.hypot(p.x - pad.x, p.y - pad.y) <= PAD_R + 18;
@@ -556,10 +589,12 @@ function doJump() {
 }
 function doPunch() {
   PADS.punch.pressT = 0.15;
-  if (canPunch()) punch();
+  if (!punchWindowOpen()) return;
+  Sound.huss();                       // every press of the punch button
+  if (punchCooldown <= 0) punch();    // the cooldown decides whether it counts
 }
-function canPunch() {
-  return state === 'tired' && player.arrived && stateT < TIRED_TIME && punchCooldown <= 0;
+function punchWindowOpen() {
+  return state === 'tired' && player.arrived && stateT < TIRED_TIME && roosterHP > 0;
 }
 
 // ============================================================================
