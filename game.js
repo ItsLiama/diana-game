@@ -74,6 +74,11 @@ function sliceSheet(img, opts) {
   sctx.drawImage(img, 0, 0);
   const data = sctx.getImageData(0, 0, w, h).data;   // throws on file:// (tainted)
 
+  // optional: wipe areas (in sheet px) before slicing, e.g. a heart that touches a face
+  for (const [ex0, ey0, ex1, ey1] of opts.erase || []) {
+    for (let y = Math.max(0, ey0); y < Math.min(h, ey1); y++)
+      for (let x = Math.max(0, ex0); x < Math.min(w, ex1); x++) data[(y * w + x) * 4 + 3] = 0;
+  }
   const alpha = new Uint8Array(N);
   for (let i = 0; i < N; i++) alpha[i] = data[i * 4 + 3];
 
@@ -147,6 +152,15 @@ function sliceSheet(img, opts) {
       let best = 0, bd = Infinity;
       bodies.forEach((b, i) => { const d = gap(c, b); if (d < bd) { bd = d; best = i; } });
       c.group = best;
+    }
+  }
+
+  // optional: keep only each frame's body, drop detached effects (hearts, lines)
+  if (opts.bodyOnly) {
+    for (let g = 0; g < expected; g++) {
+      const list = rest.filter(c => c.group === g);
+      const body = list.reduce((a, b) => (b.area > a.area ? b : a), list[0]);
+      for (const c of list) if (c !== body) c.group = -1;
     }
   }
 
@@ -248,18 +262,23 @@ function whiteSilhouette(frame) {
 const ART = {};   // filled by loadArt()
 
 async function loadArt() {
-  const [pImg, rImg, cImg, gImg, tImg] = await Promise.all([
+  const [pImg, rImg, cImg, gImg, tImg, kpImg, kdImg] = await Promise.all([
     loadImage('assets/Faded_Beard_Chibi_Action_Sprite_Sheet.png'),
     loadImage('assets/Chibi_Rooster_Boss_Animation_Sheet.png'),
     loadImage('assets/Anxious_Girl_in_Silver_Birdcage.png'),
     loadImage('assets/Twin_Pixel_Sprites__Crouching_and_Cheering.png'),
     loadImage('assets/taxi.png'),
+    loadImage('assets/kiss_player.png'),
+    loadImage('assets/kiss_diana.png'),
   ]);
   const player = sliceSheet(pImg, { name: 'player', expected: 5 });
   const rooster = sliceSheet(rImg, { name: 'rooster', expected: 4, extractProjectile: true });
   const cage = sliceSheet(cImg, { name: 'cage', expected: 1 });
   const girl = sliceSheet(gImg, { name: 'girl', expected: 2 });
   const taxi = sliceSheet(tImg, { name: 'taxi', expected: 1 });
+  // kiss poses: body only; Diana's drawn heart touches her lips, so wipe it first
+  const kissP = sliceSheet(kpImg, { name: 'kiss_player', expected: 1, bodyOnly: true });
+  const kissD = sliceSheet(kdImg, { name: 'kiss_diana', expected: 1, bodyOnly: true, erase: [[240, 310, 420, 432]] });
   paintTaxiSign(taxi.frames[0]);
   if (!rooster.projectile) throw new Error('drumstick not found in rooster sheet');
 
@@ -280,6 +299,16 @@ async function loadArt() {
   ART.cage = ds(cage.frames[0], ART.cS);
   const [scared, happy] = girl.frames.map(f => ds(f, ART.gS));
   ART.girl = { scared, happy };
+  // kiss frames: same height as the normal sprites, feet on the ground
+  ART.kpS = PLAYER_H / kissP.frames[0].bodyH;
+  ART.kdS = GIRL_H / kissD.frames[0].bodyH;
+  ART.kissP = ds(kissP.frames[0], ART.kpS);
+  ART.kissD = ds(kissD.frames[0], ART.kdS);
+  // lip points in the source images (puckered "3" mouth), relative to body centre / feet
+  const KP_LIP = [859, 388], KD_LIP = [424, 360];
+  const kp = kissP.frames[0], kd = kissD.frames[0];
+  ART.kpLip = { dx: (KP_LIP[0] - kp.sheetCx) * ART.kpS, dy: (kp.sheetBottom - KP_LIP[1]) * ART.kpS };
+  ART.kdLip = { dx: (KD_LIP[0] - kd.sheetCx) * ART.kdS, dy: (kd.sheetBottom - KD_LIP[1]) * ART.kdS };
   ART.tS = TAXI_H / taxi.frames[0].bodyH;
   ART.taxi = ds(taxi.frames[0], ART.tS);
 
@@ -466,11 +495,11 @@ let dialog = null;          // active speech bubble that waits for a tap
 function resetWorld() {
   player = { x: PLAYER_X, h: 0, vy: 0, onGround: true, hearts: MAX_HEARTS,
              dizzy: 0, invuln: 0, jumpBuf: 0, punchT: 0, targetX: PLAYER_X, walking: false, arrived: false,
-             face: 1, kbV: 0, alpha: 1 };
+             face: 1, kbV: 0, alpha: 1, kissing: false };
   rooster = { x: ROOSTER_X, throwAnim: 0, flash: 0, wobble: 0, ko: false, koT: 0 };
   cage = { falling: false, x: CAGE_X, y: CAGE_TOP, vx: 0, vy: 0, rot: 0, vrot: 0,
            bounces: 0, landed: false, landT: 0, opened: false, gone: 0 };
-  girl = { show: false, t: 0, x: 0, hop: 0, hopT: 0, alpha: 1 };
+  girl = { show: false, t: 0, x: 0, hop: 0, hopT: 0, alpha: 1, kissing: false };
   drums = []; particles = []; shake = { t: 0, dur: 1, mag: 0 };
   dodgeT = 0; nextThrow = 1.2; lastThrowT = -10; lastLane = 'low';
   punchCooldown = 0; buttons = [];
@@ -896,26 +925,31 @@ function updateWin(dt) {
   if (E.phase === 'ko') {
     if (girl.show && girl.t > 0.9 && !player.walking) go('hop');
   } else if (E.phase === 'hop') {                       // Diana hops to the player
+    // where Diana stands so that her lips almost touch his (4 px gap)
+    const kissX = player.x + ART.kpLip.dx + 4 - ART.kdLip.dx;
     girl.hopT += dt;
     girl.x -= 175 * dt;
     girl.hop = Math.abs(Math.sin(girl.hopT * Math.PI / 0.32)) * 26;
-    if (girl.x - player.x <= 112) {
-      girl.x = player.x + 112; girl.hop = 0;
+    if (girl.x <= kissX + 20) {
+      girl.x = kissX; girl.hop = 0;
+      player.kissing = girl.kissing = true;
       go('kiss');
-      const mx = player.x + 56, my = GROUND - 175;
-      particles.push({ type: 'bigheart', x: mx, y: my, vx: 0, vy: -12, life: 1.8, max: 1.8 });
-      for (let i = 0; i < 16; i++) {
-        const a = rand(0, Math.PI * 2), sp = rand(60, 200);
-        particles.push({ type: 'heart', x: mx, y: my, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
-          life: rand(1.2, 2.2), max: 2.2, size: rand(10, 20), seed: rand(0, 9) });
-      }
       Sound.kiss();
     }
-  } else if (E.phase === 'kiss') {
-    if (Math.random() < dt * 6) floatHeart(player.x + 56 + rand(-90, 90), GROUND - rand(40, 140), rand(10, 18), rand(-90, -50));
-    if (E.t > 1.7) {
+  } else if (E.phase === 'kiss') {                       // hold the kiss ~2 s
+    const lx = player.x + ART.kpLip.dx + 2;
+    const ly = GROUND + 4 - (ART.kpLip.dy + ART.kdLip.dy) / 2;
+    if (Math.random() < dt * 5) floatHeart(lx + rand(-10, 10), ly - 12, rand(8, 14), rand(-80, -45), 1.8);
+    if (E.t > 1.0 && !E.kiss2) { E.kiss2 = true; Sound.kiss(); }
+    if (E.t > 2.0) { player.kissing = girl.kissing = false; go('part'); }
+  } else if (E.phase === 'part') {                       // back to normal frames, small step back
+    girl.hopT += dt;
+    girl.x = Math.min(player.x + 112, girl.x + 160 * dt);
+    girl.hop = girl.x < player.x + 112 ? Math.abs(Math.sin(girl.hopT * Math.PI / 0.32)) * 14 : 0;
+    if (E.t > 0.45) {
+      girl.hop = 0;
       go('talk');
-      say('diana', 'בוא נחזור הביתה', () => {
+      say('diana', 'הצלת אותי!! אתה כזה סקסי חזק חתיך ומוכשר, בוא נחזור הביתה', () => {
         go('taxiIn');
         taxi = { x: W + 190, stopX: girl.x + 235, vx: 0, startX: W + 190 };
         Sound.engine(2.0, 70, 48);
@@ -1163,7 +1197,8 @@ function drawDialog() {
 function drawPlayer() {
   const P = ART.player;
   let f;
-  if (player.punchT > 0) f = P.punch;
+  if (player.kissing) f = ART.kissP;
+  else if (player.punchT > 0) f = P.punch;
   else if (player.dizzy > 0 || player.loseT !== undefined || state === 'lose') f = P.dizzy;
   else if (!player.onGround) f = P.jump;
   else if (state === 'dodge' || state === 'title' || player.walking) f = (Math.floor(time / 0.12) % 2) ? P.runB : P.runA;
@@ -1175,7 +1210,8 @@ function drawPlayer() {
   const sh = Math.max(0.4, 1 - player.h / 250);
   ctx.beginPath(); ctx.ellipse(player.x, GROUND + 3, 38 * sh, 7 * sh, 0, 0, Math.PI * 2); ctx.fill();
   if (player.alpha <= 0) return;
-  drawSprite(f, player.x, GROUND + 4 - player.h, ART.pS, { sx: player.face < 0 ? -1 : 1, alpha: player.alpha });
+  drawSprite(f, player.x, GROUND + 4 - player.h, f === ART.kissP ? ART.kpS : ART.pS,
+             { sx: player.face < 0 ? -1 : 1, alpha: player.alpha });
 }
 
 function drawDrums() {
@@ -1192,6 +1228,7 @@ function drawDrums() {
 
 function drawGirl() {
   if (!girl.show || girl.alpha <= 0) return;
+  if (girl.kissing) { drawSprite(ART.kissD, girl.x, GROUND + 4, ART.kdS); return; }
   const t = girl.t;
   const pop = t < 0.35 ? (t / 0.35) * 1.15 : 1 + 0.15 * Math.max(0, 1 - (t - 0.35) / 0.25);
   const cheer = ending.phase === 'ko' && t > 0.6 ? Math.abs(Math.sin(t * 5)) * 8 : 0;
@@ -1229,14 +1266,6 @@ function drawParticles() {
     } else if (p.type === 'heart') {
       heartPath(p.x, p.y, p.size);
       ctx.fillStyle = '#ff4f86'; ctx.fill(); ctx.strokeStyle = '#7a0f35'; ctx.lineWidth = 2; ctx.stroke();
-    } else if (p.type === 'bigheart') {
-      const age = p.max - p.life;
-      const sc = age < 0.25 ? (age / 0.25) * 1.25 : 1.25 - Math.min(0.25, (age - 0.25) * 1.2) + Math.sin(age * 12) * 0.04;
-      ctx.translate(p.x, p.y); ctx.scale(sc, sc);
-      heartPath(0, -30, 64);
-      ctx.fillStyle = '#ff2e6e'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#7a0f35'; ctx.stroke();
-      ctx.fillStyle = 'rgba(255,255,255,.55)';
-      ctx.beginPath(); ctx.ellipse(-14, -14, 7, 10, -0.6, 0, Math.PI * 2); ctx.fill();
     } else if (p.type === 'exhaust') {
       ctx.fillStyle = '#c9c9c9'; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
     } else if (p.type === 'pow') {
